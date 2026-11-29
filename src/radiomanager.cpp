@@ -767,17 +767,43 @@ std::string game_string(const char* s) {
 
 // game+0xA65DF0: is the station locked? The name is passed by value, and the function frees it, so it's read first.
 // The game knows a station by the name in its radio list, which is the folder's name as attr_text writes it.
+bool our_station(const std::string& n) {
+    return std::any_of(g_stations.begin(), g_stations.end(), [&](const Station& s) { return station::attr_text(s.name) == n; });
+}
+
 using LockedFn = bool (*)(void*, void*);
 LockedFn o_locked = nullptr;
 std::atomic<bool> g_lock_logged{false};
 bool d_locked(void* progress, void* name) {
     const std::string n = name ? game_string(static_cast<char*>(name)) : std::string();
-    const bool ours     = std::any_of(g_stations.begin(), g_stations.end(),
-                                      [&](const Station& s) { return station::attr_text(s.name) == n; });
+    const bool ours     = our_station(n);
     const bool r        = o_locked(progress, name);
     if (!ours) return r;
     if (!g_lock_logged.exchange(true)) logf("The radio asked whether \"%s\" is unlocked: it is (every station of the mod is).", n.c_str());
     return false;
+}
+
+// game+0x66DFD0: before a race, road trip or bucket list challenge (the stateflow's RadioSetMusicTrack and
+// RadioSetMusicFromGameOptions), the radio makes a list of "valid" stations from its slots 1 to 8 only, and moves the
+// player to a random one of them unless they're already on one. The mod's stations come after slot 8, so they never
+// count and the player was moved off them every time. The function takes the radio module (current station name at
+// +0x78) and the behaviour's settings: 8 track lists, then change_to_random_valid_station at +0xC0 and
+// random_station_even_on_valid at +0xC1. On one of the mod's stations, when the game would only move the player off a
+// station that isn't valid, change_to_random_valid_station is turned off for the call: everything else still happens.
+constexpr uint32_t RVA_PICK_STATION = 0x66DFD0;
+constexpr unsigned char kPickBytes[] = {0x40, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55,
+                                        0x41, 0x56, 0x41, 0x57, 0x48, 0x81, 0xEC, 0x80};
+constexpr std::size_t PICK_CURRENT = 0x78, PICK_CHANGE = 0xC0, PICK_EVEN_ON_VALID = 0xC1;
+using PickFn  = void (*)(char* module, unsigned char* settings);
+PickFn o_pick = nullptr;
+void d_pick(char* module, unsigned char* settings) {
+    if (!settings[PICK_CHANGE] || settings[PICK_EVEN_ON_VALID]) return o_pick(module, settings);
+    const std::string now = game_string(module + PICK_CURRENT);
+    if (!our_station(now)) return o_pick(module, settings);
+    settings[PICK_CHANGE] = 0;
+    o_pick(module, settings);
+    settings[PICK_CHANGE] = 1;
+    logf("The game picked the stations for what comes next: staying on \"%s\".", now.c_str());
 }
 
 // For the log, for the rest of the session: whether each DJ clip played to its end or the game stopped it. A stopped
@@ -844,6 +870,14 @@ DWORD WINAPI worker(void*) {
         logf("The radio hooks couldn't be turned on, so the stations stay silent.");
         return 0;
     }
+    // Only keeps the player on the mod's station: on its own, a mismatch leaves the stations playing.
+    if (std::memcmp(g_base + RVA_PICK_STATION, kPickBytes, sizeof kPickBytes) != 0)
+        logf("The game's code for picking the stations before an event doesn't match this game version, so events will "
+             "move you off the mod's stations.");
+    else if (FH2Hook* d = g_api->hook_function(g_mod, "event station pick", g_base + RVA_PICK_STATION,
+                                               reinterpret_cast<void*>(&d_pick), reinterpret_cast<void**>(&o_pick));
+             !d || !g_api->enable_hooks(g_mod, d))
+        logf("The hook that keeps you on the mod's stations before events couldn't go in, so events will move you off them.");
     logf("Ready: the radio's code checked and hooked.");
     watch_clips();
     return 0;

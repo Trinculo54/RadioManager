@@ -61,9 +61,13 @@ int add_setting(FH2Mod*, const FH2Setting* s) {
     return 1;
 }
 bool fake_locked(void*, void*) { return true; }   // the game: every station locked
+int g_pick_change = -1;                             // change_to_random_valid_station as the game's pick saw it
+void fake_pick(char*, unsigned char* settings) { g_pick_change = settings[0xC0]; }
 FH2Hook* hook_function(FH2Mod*, const char*, void* target, void* detour, void** orig) {
     g_detours[reinterpret_cast<char*>(target) - g_image] = detour;
-    *orig = target == g_image + 0xA65DF0 ? reinterpret_cast<void*>(&fake_locked) : target;   // the rest: never called
+    *orig = target == g_image + 0xA65DF0   ? reinterpret_cast<void*>(&fake_locked)
+            : target == g_image + 0x66DFD0 ? reinterpret_cast<void*>(&fake_pick)
+                                           : target;   // the rest: never called
     return reinterpret_cast<FH2Hook*>(target);
 }
 
@@ -211,8 +215,8 @@ int main(int argc, char** argv) {
     assert(GetFileAttributesA((rm + "README.txt").c_str()) != INVALID_FILE_ATTRIBUTES);
     assert(GetFileAttributesA((dir + "RadioManager.ini").c_str()) != INVALID_FILE_ATTRIBUTES);
 
-    for (int i = 0; i < 100 && g_detours.size() < 3; ++i) Sleep(50);
-    assert(g_detours.count(0x10189A0) && g_detours.count(0x10221F2) && g_detours.count(0xA65DF0));
+    for (int i = 0; i < 100 && g_detours.size() < 4; ++i) Sleep(50);
+    assert(g_detours.count(0x10189A0) && g_detours.count(0x10221F2) && g_detours.count(0xA65DF0) && g_detours.count(0x66DFD0));
     Sleep(200);   // "Ready"
 
     // FMOD's Sound::getUserData, replaced now that the code check is done: a "sound" here is a slot holding userdata.
@@ -271,6 +275,26 @@ int main(int argc, char** argv) {
     auto s1 = msvc("Deep Test"), s2 = msvc("Drum & Bass FM"), s3 = msvc("Horizon Deep"), hp = msvc("Horizon Pulse");
     assert(!locked(nullptr, s1.data()) && !locked(nullptr, s2.data()) && !locked(nullptr, s3.data()));
     assert(locked(nullptr, hp.data()));
+
+    // The pick before an event: on the mod's station the game isn't told to move the player to a valid one; on its own
+    // stations, or when it wants a random station anyway, it is.
+    auto pick = reinterpret_cast<void (*)(char*, unsigned char*)>(g_detours[0x66DFD0]);
+    auto pick_sees = [&](const char* current, bool change, bool even_on_valid) {
+        std::vector<char> module(0x100, 0);
+        const auto name = msvc(current);
+        std::memcpy(module.data() + 0x78, name.data(), 32);
+        unsigned char settings[0xC8] = {};
+        settings[0xC0] = change;
+        settings[0xC1] = even_on_valid;
+        g_pick_change = -1;
+        pick(module.data(), settings);
+        assert(settings[0xC0] == change);   // put back after the call
+        return g_pick_change;
+    };
+    assert(pick_sees("Deep Test", true, false) == 0 && pick_sees("Drum & Bass FM", true, false) == 0);
+    assert(pick_sees("Horizon Pulse", true, false) == 1 && pick_sees("Deep Test", true, true) == 1);
+    assert(pick_sees("Deep Test", false, false) == 0 && pick_sees("", true, false) == 1);
+    assert(logged("staying on \"Deep Test\""));
 
     // The DJ's clip, between tracks: in the list as a stinger, and played from the DJ folder.
     assert(en.find("SoundName=\"RM01S001\" SampleLength=\"3000\" StartNextTrack=\"2900\" End=\"3000\"") != std::string::npos);
